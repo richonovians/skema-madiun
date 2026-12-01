@@ -1,29 +1,37 @@
-# GitLab CI/CD — SKM & Pengaduan Masyarakat (backend + frontend)
-# Pipeline: lint → build → test (unit + e2e dengan PostgreSQL) + pemeriksaan migrasi.
-# `apps/web` sengaja DIKECUALIKAN dari job `lint`/root eslint (lihat eslint.config.mjs +
-# .prettierignore) — job `web:lint` di bawah menutup celah itu dengan linter-nya sendiri.
+# GitLab CI/CD -- padanan .github/workflows/ci.yml untuk git.madiunkab.go.id.
+#
+# Berkas ini sempat tertinggal sejak 30 Juli 2026 sementara CI GitHub terus
+# dirawat, sehingga pipeline GitLab gagal karena hal-hal yang di GitHub sudah
+# lama diperbaiki (DATA_ENCRYPTION_KEY tak ada, SESSION_JWT_SECRET terlalu
+# pendek, tanpa seed, tanpa psql). Ditulis ulang 1 Desember 2026 agar SEJAJAR:
+# job, urutan langkah, dan nilai lingkungannya sama dengan ci.yml. Alasan tiap
+# langkah ditulis lengkap di ci.yml dan tidak diulang di sini; yang ditulis di
+# sini hanya bagian yang BERBEDA karena GitLab bukan GitHub Actions.
+#
+# KALAU MENGUBAH SALAH SATU BERKAS, UBAH JUGA YANG LAIN.
+#
+# Diandaikan runner berexecutor Docker. Tiga job berjalan serentak di satu
+# stage, persis seperti tiga job di GitHub.
 
 workflow:
   rules:
+    # Padanan `pull_request` + `push: branches: [main]`. Tanpa syarat cabang
+    # bawaan, setiap dorongan ke cabang yang punya MR memicu DUA pipeline.
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-    - if: $CI_COMMIT_BRANCH
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    # Tombol "Run pipeline" di antarmuka GitLab.
+    - if: $CI_PIPELINE_SOURCE == "web"
 
 stages:
-  - lint
-  - build
-  - test
-
-variables:
-  POSTGRES_USER: skm
-  POSTGRES_PASSWORD: skm_dev_password
-  POSTGRES_DB: skm_db
-  DATABASE_URL: 'postgresql://skm:skm_dev_password@postgres:5432/skm_db?schema=public'
-  # CI hanya butuh app.init() berhasil boot (fail-fast validateEnv) — bukan token nyata
-  # yang pernah dipakai siapa pun. Aman sebagai nilai tetap di CI (bukan secret produksi).
-  SESSION_JWT_SECRET: 'ci-only-secret-tidak-untuk-produksi'
+  - uji
 
 default:
+  # Mayor yang sama dengan .nvmrc (22). Image tak dapat membaca .nvmrc, jadi
+  # angka ini ditulis tangan: ubah bersama bila .nvmrc naik.
   image: node:22
+  # Padanan `concurrency: cancel-in-progress`. Berlaku selama setelan proyek
+  # "Auto-cancel redundant pipelines" menyala (bawaan GitLab).
+  interruptible: true
   cache:
     key:
       files:
@@ -31,47 +39,148 @@ default:
     paths:
       - .pnpm-store
   before_script:
-    - npm install -g pnpm@9.15.0 --force
+    # Versi pnpm dibaca dari kolom `packageManager` di package.json, satu-satunya
+    # sumber kebenaran, sama seperti pnpm/action-setup di GitHub.
+    - npm install -g "pnpm@$(node -p "require('./package.json').packageManager.split('@')[1].split('+')[0]")"
     - pnpm config set store-dir .pnpm-store
     - pnpm install --frozen-lockfile
     - pnpm --filter @skm-spm/api exec prisma generate
 
-lint:
-  stage: lint
+# Dua job e2e memakai Postgres sebagai layanan. Di GitHub layanan itu dijangkau
+# lewat localhost; di GitLab (executor Docker) ia kontainer terpisah bernama
+# `postgres`. Nama itu DITOLAK scripts/uji-e2e.ts, yang sengaja hanya mau
+# menulis ke host lokal (pastikanHostLokal), dan palang itu tidak boleh
+# dilonggarkan demi CI. Jadi porta 5432 di kontainer job diteruskan ke layanan
+# lewat socat, dan DATABASE_URL tetap berbunyi localhost seperti di GitHub.
+#
+# Pada executor Kubernetes layanan sudah berada di localhost; penerusannya
+# dilewati bila 127.0.0.1:5432 sudah menjawab.
+#
+# postgresql-client juga dipasang karena scripts/pulihkan.cjs (dipanggil
+# test/pulihkan-tujuan-baru.e2e-spec.ts) memakai psql lokal, dan tanpa psql ia
+# beralih ke `docker exec` yang tak tersedia di sini. Runner GitHub sudah
+# membawa psql bawaan; image node:22 tidak.
+.postgres-lokal:
+  services:
+    # Versi disamakan dengan docker-compose.yml dan ci.yml.
+    - name: postgres:18-alpine
+      alias: postgres
+  before_script:
+    - apt-get update -qq
+    - apt-get install -y -qq --no-install-recommends postgresql-client socat $PAKET_TAMBAHAN
+    - |
+      if pg_isready -q -h 127.0.0.1 -p 5432; then
+        echo "Postgres sudah di localhost, penerusan dilewati."
+      else
+        socat TCP-LISTEN:5432,bind=127.0.0.1,reuseaddr,fork TCP:postgres:5432 &
+      fi
+    - |
+      for i in $(seq 1 60); do
+        pg_isready -q -h 127.0.0.1 -p 5432 -U "$POSTGRES_USER" && break
+        sleep 1
+      done
+      pg_isready -h 127.0.0.1 -p 5432 -U "$POSTGRES_USER"
+    # `before_script` milik job menggantikan milik `default`, tidak menambahinya.
+    - npm install -g "pnpm@$(node -p "require('./package.json').packageManager.split('@')[1].split('+')[0]")"
+    - pnpm config set store-dir .pnpm-store
+    - pnpm install --frozen-lockfile
+    - pnpm --filter @skm-spm/api exec prisma generate
+
+mutu:
+  stage: uji
+  timeout: 20m
+  variables:
+    # Sengaja tak bisa dihubungi. Alasannya di ci.yml, job `mutu`.
+    DATABASE_URL: postgresql://tanpa:basisdata@127.0.0.1:1/tidak_ada
   script:
     - pnpm lint
     - pnpm format:check
+    # Bentuk `run <skrip>` dipertahankan dari ci.yml (lihat alasannya di sana).
+    # Reporter github-actions dibuang karena tak berarti di GitLab.
+    - pnpm --filter @skm-spm/api run test
+    - pnpm --filter @skm-spm/web run test
+    - pnpm build
 
-web:lint:
-  stage: lint
+e2e-api:
+  stage: uji
+  extends: .postgres-lokal
+  timeout: 25m
+  variables:
+    POSTGRES_USER: skm
+    POSTGRES_PASSWORD: skm
+    POSTGRES_DB: skm_uji
+    DATABASE_URL: postgresql://skm:skm@localhost:5432/skm_uji?schema=public
+    # NILAI PALSU, HANYA UNTUK RUNNER INI. Sama persis dengan ci.yml; alasan
+    # kedua kunci wajib ada ditulis di sana.
+    SESSION_JWT_SECRET: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+    DATA_ENCRYPTION_KEY: deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef
   script:
-    - pnpm --filter @skm-spm/web lint
+    - pnpm --filter @skm-spm/api prisma:deploy
+    - pnpm --filter @skm-spm/api db:seed
+    - pnpm --filter @skm-spm/api run test:e2e
 
-build:
-  stage: build
+# Dijalankan, tetapi BELUM gerbang -- padanan `continue-on-error: true` di
+# ci.yml. Pipeline tetap hijau bila job ini gagal, dengan tanda peringatan.
+e2e-web:
+  stage: uji
+  extends: .postgres-lokal
+  timeout: 40m
+  allow_failure: true
+  variables:
+    PAKET_TAMBAHAN: nginx
+    POSTGRES_USER: skm
+    POSTGRES_PASSWORD: skm
+    POSTGRES_DB: skm_e2e
+    DATABASE_URL: postgresql://skm:skm@localhost:5432/skm_e2e?schema=public
+    SESSION_JWT_SECRET: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+    DATA_ENCRYPTION_KEY: deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef
+    CORS_ORIGIN: http://skema.local
+    WEB_APP_URL: http://skema.local
+    NEXT_PUBLIC_API_URL: /api/v1
+    NEXT_TELEMETRY_DISABLED: '1'
+    E2E_IDENTIFIER: seed-admin-kabupaten
+    E2E_DATA_CONTOH: '1'
+    DEV_LOGIN_ENABLED: 'true'
+    PLAYWRIGHT_JUNIT_OUTPUT_NAME: playwright-junit.xml
   script:
-    - pnpm --filter @skm-spm/api build
-
-web:build:
-  stage: build
-  script:
-    - pnpm --filter @skm-spm/web build
-
-# Pastikan schema.prisma tidak "drift" dari migrasi (skema berubah tapi lupa migrasi).
-migrate_check:
-  stage: build
-  services:
-    - name: postgres:18-alpine
-  script:
-    - pnpm --filter @skm-spm/api exec prisma validate
-    - pnpm --filter @skm-spm/api exec prisma migrate deploy
-    - pnpm --filter @skm-spm/api exec prisma migrate diff --from-url "$DATABASE_URL" --to-schema-datamodel prisma/schema.prisma --exit-code
-
-test:
-  stage: test
-  services:
-    - name: postgres:18-alpine
-  script:
-    - pnpm --filter @skm-spm/api exec prisma migrate deploy
-    - pnpm --filter @skm-spm/api test
-    - pnpm --filter @skm-spm/api test:e2e
+    - pnpm --filter @skm-spm/api prisma:deploy
+    - pnpm --filter @skm-spm/api db:seed
+    # Sama dengan langkah "Siapkan akun uji tiga peran" di ci.yml.
+    - |
+      PGPASSWORD="$POSTGRES_PASSWORD" psql -h localhost -U skm -d skm_e2e -v ON_ERROR_STOP=1 <<'SQL'
+      DO $$
+      DECLARE n integer;
+      BEGIN
+        UPDATE users
+           SET roles = ARRAY['kabupaten', 'opd', 'responden']::user_role[],
+               opd_id = (SELECT id FROM opd WHERE kode = 'DINKES')
+         WHERE sso_subject = 'seed-admin-kabupaten';
+        GET DIAGNOSTICS n = ROW_COUNT;
+        IF n <> 1 THEN
+          RAISE EXCEPTION 'seed-admin-kabupaten tidak ditemukan (% baris)', n;
+        END IF;
+      END $$;
+      SQL
+    # Di GitHub nginx dijalankan sebagai kontainer `--network host`. Job GitLab
+    # tak punya daemon Docker, jadi nginx dipasang di kontainer job itu sendiri
+    # dengan berkas konfigurasi yang SAMA; hanya alamat upstream-nya ditukar.
+    - echo '127.0.0.1 skema.local' >> /etc/hosts
+    - rm -f /etc/nginx/sites-enabled/default
+    - sed 's/host\.docker\.internal/127.0.0.1/g' infra/nginx/dev.conf > /etc/nginx/conf.d/skema.conf
+    - nginx -t
+    - nginx
+    # Runner GitHub membawa Chrome; image node:22 tidak. `channel: 'chrome'` di
+    # playwright.config.ts menuntut Google Chrome sungguhan, bukan chromium.
+    - cd apps/web
+    - pnpm exec playwright install --with-deps chrome
+    - pnpm exec playwright test --reporter=list,junit,html
+  after_script:
+    - tail -n 50 /var/log/nginx/error.log /var/log/nginx/access.log 2>/dev/null || true
+  artifacts:
+    when: always
+    expire_in: 14 days
+    paths:
+      - apps/web/playwright-report/
+      - apps/web/test-results/
+    reports:
+      junit: apps/web/playwright-junit.xml

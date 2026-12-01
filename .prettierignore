@@ -5,6 +5,11 @@ dist
 build
 coverage
 
+# Simpanan pnpm milik CI GitLab. Cache GitLab hanya menerima jalur di dalam
+# direktori proyek, jadi .gitlab-ci.yml menaruhnya di sini -- dan tanpa baris
+# ini `format:check` memeriksa ribuan berkas simpanan itu lalu memerah.
+.pnpm-store
+
 # Lockfile & generated
 pnpm-lock.yaml
 **/prisma/generated
